@@ -38,6 +38,7 @@ from src.memory.vector_store import VectorStore, MemoryEntry
 from src.memory.retriever import MemoryRetriever
 from src.memory.extractor import MemoryExtractor
 from src.memory.exporter import export_chat_history, export_memories, export_full
+from src.proactive import ProactiveEngine, ProactiveScheduler
 from src.exceptions import (
     APIException,
     APIKeyError,
@@ -67,6 +68,24 @@ DEFAULT_EXPORT_DIR = "data/archives"
 
 # 对话轮次 ID 前缀
 TURN_ID_PREFIX = "turn"
+
+
+def _print_wrapped(text: str, prefix: str = "", width: int = 56) -> None:
+    """按指定宽度换行打印文本，自动在中文/英文单词边界处换行。
+
+    Args:
+        text: 要打印的文本。
+        prefix: 每行前缀。
+        width: 每行最大宽度（字符数）。
+    """
+    line = ""
+    for char in text:
+        line += char
+        if len(line) >= width:
+            print(f"{prefix}{line}")
+            line = ""
+    if line:
+        print(f"{prefix}{line}")
 
 
 class CompanionApp:
@@ -119,10 +138,13 @@ class CompanionApp:
         # ── 4. 初始化记忆系统 ──
         self._init_memory_system(memory_db_path)
 
-        # ── 5. 加载角色卡 ──
+        # ── 5. 初始化主动消息引擎 ──
+        self._init_proactive_engine()
+
+        # ── 6. 加载角色卡 ──
         self._load_card(card_path or DEFAULT_CARD_PATH)
 
-        # ── 6. 加载世界书 ──
+        # ── 7. 加载世界书 ──
         self._load_world_book()
 
         # ── 状态 ──
@@ -180,6 +202,18 @@ class CompanionApp:
             self.retriever = None  # type: ignore[assignment]
             self.extractor = None  # type: ignore[assignment]
             print(f"  [警告] 记忆系统初始化失败: {e}，将跳过记忆功能")
+
+    def _init_proactive_engine(self) -> None:
+        """初始化主动消息引擎（决策器 + 调度器）。"""
+        try:
+            self.proactive_engine = ProactiveEngine()
+            self.proactive_scheduler = ProactiveScheduler()
+            self._log.info("主动消息引擎已就绪")
+        except Exception as e:
+            self._log.error(f"主动消息引擎初始化失败: {e}")
+            self.proactive_engine = None  # type: ignore[assignment]
+            self.proactive_scheduler = None  # type: ignore[assignment]
+            print(f"  [警告] 主动消息引擎初始化失败: {e}")
 
     def _load_card(self, card_path: str) -> None:
         """加载角色卡。
@@ -245,6 +279,8 @@ class CompanionApp:
             "/cost": self._cmd_cost,
             "/quit": self._cmd_quit,
             "/q": self._cmd_quit,
+            "/proactive": self._cmd_proactive,
+            "/pa": self._cmd_proactive,
         }
 
         handler = handlers.get(cmd)
@@ -273,6 +309,8 @@ class CompanionApp:
         print("    /clear            清空对话上下文")
         print("    /cost             显示 API 费用统计")
         print("    /quit, /q         退出程序")
+        print("    /proactive, /pa   手动触发主动消息")
+        print("    /proactive status 查看主动消息状态")
         print()
         print("  示例:")
         print("    /card data/role_cards/小美.json")
@@ -428,6 +466,101 @@ class CompanionApp:
         """退出应用。"""
         print("\n  [提示] 再见！期待下次聊天~")
         return False
+
+    def _cmd_proactive(self, arg: str) -> bool:
+        """手动触发主动消息。
+
+        显示决策过程，如果条件满足则生成并显示主动消息。
+
+        Args:
+            arg: 可选参数，支持 "status" 查看当前状态。
+        """
+        # 处理子命令
+        if arg.lower() == "status":
+            return self._cmd_proactive_status()
+
+        if self.proactive_engine is None or self.proactive_scheduler is None:
+            print("  [错误] 主动消息引擎未初始化")
+            return True
+
+        print()
+        print("=" * 60)
+        print("  主动消息 - 手动触发")
+        print("=" * 60)
+
+        # ── 显示决策信息 ──
+        proactive_enabled = user_settings.get("proactive_enabled")
+        wake_time = user_settings.get("wake_time")
+        sleep_time = user_settings.get("sleep_time")
+        interval = user_settings.get("proactive_interval_minutes")
+        last_sent = self.proactive_scheduler.get_last_sent_time()
+
+        print(f"  主动消息: {'已开启' if proactive_enabled else '未开启'}")
+        print(f"  活跃时段: {wake_time} ~ {sleep_time}")
+        print(f"  最小间隔: {interval} 分钟")
+        if last_sent:
+            from src.utils.time_utils import time_diff_seconds, now_cst
+            elapsed = time_diff_seconds(last_sent, now_cst())
+            print(f"  上次发送: {last_sent.strftime('%Y-%m-%d %H:%M')} "
+                  f"({elapsed / 60:.0f} 分钟前)")
+        else:
+            print(f"  上次发送: 从未发送")
+        print(f"  累计发送: {self.proactive_scheduler.get_total_sent_count()} 次")
+        print("-" * 60)
+
+        # ── 执行决策和生成 ──
+        try:
+            message = self.proactive_engine.decide_and_generate(
+                card=self.player,
+                retriever=self.retriever,
+                api_client=self.client,
+                last_sent_time=last_sent,
+            )
+
+            if message is None:
+                print("  结果: 不满足发送条件，跳过")
+                print("=" * 60)
+                print()
+            else:
+                print(f"  生成的主动消息:")
+                print(f"  ┌{'─' * 56}┐")
+                # 自动换行显示
+                _print_wrapped(message, prefix="  │ ", width=56)
+                print(f"  └{'─' * 56}┘")
+                print("=" * 60)
+                print()
+
+                # 更新发送时间
+                self.proactive_scheduler.update_last_sent_time()
+                print("  [提示] 已更新上次发送时间")
+        except Exception as e:
+            print(f"  [错误] 主动消息生成失败: {e}")
+            self._log.error(f"主动消息生成失败: {e}", exc_info=True)
+
+        return True
+
+    def _cmd_proactive_status(self) -> bool:
+        """显示主动消息引擎的详细状态。"""
+        if self.proactive_scheduler is None:
+            print("  [提示] 主动消息引擎未初始化")
+            return True
+
+        state = self.proactive_scheduler.get_state()
+        print()
+        print("=" * 60)
+        print("  主动消息引擎 - 状态详情")
+        print("=" * 60)
+        print(f"  版本:        {state.get('version', 'N/A')}")
+        print(f"  上次发送:    {state.get('last_sent_time', '从未')}")
+        print(f"  累计发送:    {state.get('total_sent_count', 0)} 次")
+        print()
+        print("  用户设置:")
+        print(f"    开启:      {user_settings.get('proactive_enabled')}")
+        print(f"    活跃时段:  {user_settings.get('wake_time')} ~ {user_settings.get('sleep_time')}")
+        print(f"    最小间隔:  {user_settings.get('proactive_interval_minutes')} 分钟")
+        print("=" * 60)
+        print()
+        return True
 
     # -------------------------------------------------------------------------
     # 对话主流程
